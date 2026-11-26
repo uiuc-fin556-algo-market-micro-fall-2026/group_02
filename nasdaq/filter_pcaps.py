@@ -5,6 +5,12 @@ Usage:  python3 filter_pcaps.py                      (Feb 1 - Apr 30 2025)
         python3 filter_pcaps.py 20250203             (one day)
         python3 filter_pcaps.py 20250203 20250214    (a range)
 
+Days are Nasdaq trading days in US Eastern time. The raw folders do not line
+up with them: a session runs until about 8pm ET, so its last part spills into
+the next folder (the reason there are Saturday folders but no Sunday ones).
+So each 10-minute file is given to the trading day of its first packet's
+timestamp, converted to ET, regardless of which folder it sits in.
+
 Weekends are skipped, and so are days whose output already exists, so an
 interrupted run can simply be started again.
 
@@ -28,11 +34,12 @@ import sys
 import time
 from datetime import datetime, timedelta
 from multiprocessing import Pool
+from zoneinfo import ZoneInfo
 
 import zstandard
 
 BASE_DIR = "/student_work/gengler2/Nasdaq Parsing"  # <- set this once
-RAW_DIR = "/db_pcaps/nasdaq_pcaps"  # <- TODO: check the real path
+RAW_DIR = "/db_pcaps/xnas_pcaps"
 OUT_DIR = os.path.join(BASE_DIR, "pcaps")
 DEFAULT_RANGE = ("20250201", "20250430")
 
@@ -49,6 +56,7 @@ PCAP_HEADER_LEN = 24
 RECORD_HEADER_LEN = 16
 MOLD_HEADER_LEN = 20  # session (10) + sequence number (8) + message count (2)
 CHUNK = 1 << 20
+EASTERN = ZoneInfo("America/New_York")
 
 
 def read_exact(stream, n):
@@ -74,6 +82,33 @@ def records(src):
             return
         _, _, captured_len, _ = struct.unpack(record_format, record)
         yield header, record, read_exact(stream, captured_len)
+
+
+def first_packet_time(path):
+    """Return the first packet's capture time as a UTC epoch second, else None."""
+    with open(path, "rb") as src:
+        stream = zstandard.ZstdDecompressor().stream_reader(src)
+        header = read_exact(stream, PCAP_HEADER_LEN)
+        record = read_exact(stream, RECORD_HEADER_LEN)
+    if len(record) < RECORD_HEADER_LEN:
+        return None
+    endian = "<" if header[:4] in (b"\xd4\xc3\xb2\xa1", b"\x4d\x3c\xb2\xa1") else ">"
+    (seconds,) = struct.unpack_from(endian + "I", record)
+    return seconds
+
+
+def sources_for(day):
+    """Return the raw files whose first packet falls on trading day `day` (ET),
+    in time order. They can sit in that day's folder or the next one."""
+    d = datetime.strptime(day, "%Y%m%d").date()
+    folders = [d, d + timedelta(days=1)]
+    found = []
+    for folder in folders:
+        for path in glob.glob(os.path.join(RAW_DIR, folder.strftime("%Y%m%d"), "*.pcap.zst")):
+            seconds = first_packet_time(path)
+            if seconds is not None and datetime.fromtimestamp(seconds, EASTERN).date() == d:
+                found.append((seconds, path))
+    return [path for _, path in sorted(found)]
 
 
 def udp_payload(frame):
@@ -186,9 +221,8 @@ def gb(n):
     return f"{n / 1e9:,.2f} GB"
 
 
-def filter_day(day, pool):
+def filter_day(day, sources, pool):
     """Filter one day. Returns False if it stopped for lack of disk space."""
-    sources = sorted(glob.glob(os.path.join(RAW_DIR, day, "*.pcap.zst")))
     out_path = os.path.join(OUT_DIR, f"{day}.pcap.zst")
     partial_path = out_path + ".partial"
     zst_in = sum(os.path.getsize(s) for s in sources)
@@ -259,10 +293,11 @@ def run():
             if os.path.exists(os.path.join(OUT_DIR, f"{day}.pcap.zst")):
                 print(f"{day}: already done, skipping")
                 continue
-            if not glob.glob(os.path.join(RAW_DIR, day, "*.pcap.zst")):
+            sources = sources_for(day)
+            if not sources:
                 print(f"{day}: no raw files (holiday?), skipping")
                 continue
-            if not filter_day(day, pool):
+            if not filter_day(day, sources, pool):
                 sys.exit("Stopping: not enough disk space.")
     print("All days finished.")
 
