@@ -5,23 +5,25 @@ Usage:  python3 filter_pcaps.py                      (Feb 1 - Apr 30 2025)
         python3 filter_pcaps.py 20250203             (one day)
         python3 filter_pcaps.py 20250203 20250214    (a range)
 
-Days are Nasdaq trading days in US Eastern time. The raw folders do not line
-up with them: a session runs until about 8pm ET, so its last part spills into
-the next folder (the reason there are Saturday folders but no Sunday ones).
-So each 10-minute file is given to the trading day of its first packet's
-timestamp, converted to ET, regardless of which folder it sits in.
+One output file per raw folder, the same days as the CME output, so the two
+line up. A Nasdaq session runs until about 8pm ET, so the start of each
+folder can hold the tail of the previous trading day's session (this is why
+there are Saturday folders). Those files use the previous day's TLT locate
+code, so each file is matched to its trading day (its first packet's time in
+US Eastern time) and filtered with that day's code.
 
-Weekends are skipped, and so are days whose output already exists, so an
-interrupted run can simply be started again.
+Sundays are skipped (there are no Sunday folders), and so are days whose
+output already exists, so an interrupted run can simply be started again.
 
 How it works: ITCH identifies each stock by a "stock locate" code that is
-assigned fresh every day in the Stock Directory ('R') messages sent before the
-open. So each day is done in two passes:
-  1. Read the day's files in order until the 'R' message for TLT turns up,
-     and note its locate code.
-  2. Filter all of the day's files in parallel, keeping every packet that
-     holds at least one message for that locate code, or a System Event
-     ('S', locate 0) message.
+assigned fresh every trading day in the Stock Directory ('R') messages sent
+before the open, and it does change from day to day. So each folder is done
+in two passes:
+  1. For each trading day its files belong to, read that trading day's files
+     in order until the 'R' message for TLT turns up, and note its code.
+  2. Filter all of the folder's files in parallel, keeping every packet that
+     holds at least one message for its trading day's code, or a System
+     Event ('S', locate 0) message.
 Packets are kept whole, so a kept packet can also hold messages for other
 stocks; whoever parses the output should still check the locate code. Packets
 for other stocks are dropped, so MoldUDP64 sequence numbers will have gaps.
@@ -97,18 +99,25 @@ def first_packet_time(path):
     return seconds
 
 
-def sources_for(day):
-    """Return the raw files whose first packet falls on trading day `day` (ET),
-    in time order. They can sit in that day's folder or the next one."""
-    d = datetime.strptime(day, "%Y%m%d").date()
-    folders = [d, d + timedelta(days=1)]
+def folder_files(day):
+    """Return [(trading day, path)] for a raw folder, in time order. The trading
+    day is the US Eastern date of the file's first packet."""
     found = []
-    for folder in folders:
-        for path in glob.glob(os.path.join(RAW_DIR, folder.strftime("%Y%m%d"), "*.pcap.zst")):
-            seconds = first_packet_time(path)
-            if seconds is not None and datetime.fromtimestamp(seconds, EASTERN).date() == d:
-                found.append((seconds, path))
-    return [path for _, path in sorted(found)]
+    for path in glob.glob(os.path.join(RAW_DIR, day, "*.pcap.zst")):
+        seconds = first_packet_time(path)
+        if seconds is not None:
+            found.append((seconds, datetime.fromtimestamp(seconds, EASTERN).date(), path))
+    return [(trading_day, path) for _, trading_day, path in sorted(found)]
+
+
+def locate_for(trading_day, cache):
+    """Return TLT's locate code on a trading day, or None if it can't be found.
+    The 'R' messages come before the open, so they are in the folder of the
+    same date."""
+    if trading_day not in cache:
+        files = [p for d, p in folder_files(trading_day.strftime("%Y%m%d")) if d == trading_day]
+        cache[trading_day] = find_locate(files)
+    return cache[trading_day]
 
 
 def udp_payload(frame):
@@ -173,7 +182,7 @@ def keep_packet(payload, locate):
         if payload[offset] == ord("S"):  # System Event: market open/close etc.
             return True
         (msg_locate,) = struct.unpack_from(">H", payload, offset + 1)
-        if msg_locate == locate:
+        if locate is not None and msg_locate == locate:
             return True
     return False
 
@@ -221,22 +230,30 @@ def gb(n):
     return f"{n / 1e9:,.2f} GB"
 
 
-def filter_day(day, sources, pool):
-    """Filter one day. Returns False if it stopped for lack of disk space."""
+def filter_day(day, files, pool, locates):
+    """Filter one raw folder. Returns False if it stopped for lack of disk space."""
+    sources = [path for _, path in files]
     out_path = os.path.join(OUT_DIR, f"{day}.pcap.zst")
     partial_path = out_path + ".partial"
     zst_in = sum(os.path.getsize(s) for s in sources)
     print(f"{day}: {len(sources)} files, {gb(zst_in)} input, {free_gb():.0f} GB free", flush=True)
 
-    locate = find_locate(sources)
-    if locate is None:
-        print(f"{day}: no Stock Directory message for {SYMBOL.decode().strip()}, skipping")
-        return True
-    print(f"{day}: {SYMBOL.decode().strip()} has stock locate {locate}", flush=True)
+    name = SYMBOL.decode().strip()
+    for trading_day in sorted({d for d, _ in files}):
+        count = sum(d == trading_day for d, _ in files)
+        locate = locate_for(trading_day, locates)
+        if locate is None and trading_day.weekday() < 5:
+            print(f"{day}: WARNING, no Stock Directory message for {name} on {trading_day}; "
+                  f"{count} files from that day keep only System Event packets", flush=True)
+        else:
+            print(f"{day}: {count} files from trading day {trading_day}, {name} locate {locate}",
+                  flush=True)
+    file_locates = [locate_for(d, locates) for d, _ in files]
 
     parts_dir = os.path.join(OUT_DIR, f"{day}_parts")
     os.makedirs(parts_dir, exist_ok=True)
-    jobs = [(s, os.path.join(parts_dir, os.path.basename(s)), locate) for s in sources]
+    jobs = [(s, os.path.join(parts_dir, os.path.basename(s)), loc)
+            for s, loc in zip(sources, file_locates)]
 
     params = zstandard.ZstdCompressionParameters.from_level(
         FINAL_LEVEL, window_log=FINAL_WINDOW_LOG, enable_ldm=True, threads=FINAL_THREADS
@@ -285,19 +302,20 @@ def run():
     first, last = (args[0], args[-1]) if args else DEFAULT_RANGE
     os.makedirs(OUT_DIR, exist_ok=True)
 
+    locates = {}  # trading day -> TLT locate code
     with Pool(WORKERS) as pool:
         for d in days_between(first, last):
             day = d.strftime("%Y%m%d")
-            if d.weekday() >= 5:  # Saturday, Sunday
+            if d.weekday() == 6:  # Sunday
                 continue
             if os.path.exists(os.path.join(OUT_DIR, f"{day}.pcap.zst")):
                 print(f"{day}: already done, skipping")
                 continue
-            sources = sources_for(day)
-            if not sources:
+            files = folder_files(day)
+            if not files:
                 print(f"{day}: no raw files (holiday?), skipping")
                 continue
-            if not filter_day(day, sources, pool):
+            if not filter_day(day, files, pool, locates):
                 sys.exit("Stopping: not enough disk space.")
     print("All days finished.")
 
