@@ -19,6 +19,14 @@ the position, only a small edge was retained for very liquid ETFs.
 
 ---
 
+| Name | About | Contact |
+|---|---|---|
+| **Elliot Gengler** | Elliot Gengler is pursuing a Master of Science in Financial Engineering at the University of Illinois at Urbana-Champaign. Expert at agentic coding and financial engineer, he excels at researching and modeling financial series data, and applying these models to trading decisions. | [LinkedIn](https://www.linkedin.com/in/elliot-gengler-8020a4289/)|
+| **Arnav Aggarwal** | Arnav Aggarwal is pursuing a Master of Science in Financial Engineering at the University of Illinois at Urbana-Champaign. Having extensive experience in predictive modeling of credit spreads, he is interested in modeling and projections of spreads and losses when applied to market strategies. | [LinkedIn](https://www.linkedin.com/in/arnav-aggarwal-8a7ba923a/) |
+| **Alberto Munoz** | Alberto Munoz is pursuing a Master of Science in Financial Engineering at the University of Illinois at Urbana-Champaign. Having experience as a software engineer and in computational cosmology, he is interested in the applications of software to financial problems. | [LinkedIn](https://www.linkedin.com/in/amunoz-sde)|
+
+---
+
 ## Contents
 1. [Questions](#1-Questions)
 2. [From PCAPS to Order Books](#2-From-PCAPS-to-Order-Books)
